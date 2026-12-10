@@ -160,10 +160,10 @@ def test_invalid_amount_or_currency_is_rejected(setup, amount, currency):
 
 def test_other_events_are_stored_but_not_marked_processed(setup):
     client, session, *_ = setup
-    resp = post(client, event(name="transfer.success", event_id=9, reference="tr1"))
+    resp = post(client, event(name="invoice.create", event_id=9, reference="inv1"))
     assert resp.status_code == 200
     row = session.scalar(select(WebhookEvent))
-    assert row.event_ref == "transfer.success:9" and row.processed_at is None
+    assert row.event_ref == "invoice.create:9" and row.processed_at is None
 
 
 def test_verification_can_be_turned_off_for_local_simulation(setup, monkeypatch):

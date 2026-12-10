@@ -1,6 +1,22 @@
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.config import settings
+from app.routers import accounts, kyc, me, webhooks
 
 app = FastAPI(title="PaySplit API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[o.strip() for o in settings.cors_origins.split(",") if o.strip()],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+
+app.include_router(me.router)
+app.include_router(kyc.router)
+app.include_router(accounts.router)
+app.include_router(webhooks.router)
 
 
 @app.get("/health")

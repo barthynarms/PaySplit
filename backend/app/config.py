@@ -5,11 +5,23 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     database_url: str = "postgresql+psycopg://user:password@localhost:5432/paysplit"
+
+    supabase_url: str = ""
     supabase_jwt_secret: str = ""
+
     paystack_secret_key: str = ""
+    paystack_webhook_secret: str = ""
+    paystack_base_url: str = "https://api.paystack.co"
+    paystack_preferred_bank: str = "test-bank"
+    paystack_verify_charges: bool = True
+
     dojah_app_id: str = ""
     dojah_secret_key: str = ""
+    dojah_base_url: str = "https://sandbox.dojah.io"
+
+    kyc_max_attempts_per_day: int = 5
     cron_secret: str = "change-me"
+    cors_origins: str = "http://localhost:5173"
 
 
 settings = Settings()

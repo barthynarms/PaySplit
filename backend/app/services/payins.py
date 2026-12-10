@@ -4,8 +4,10 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.integrations.paystack import PaystackClient
-from app.models import Account, Notification, Payin
+from app.models import Account, Payin, User
 from app.services.ledger import get_external_account, post_transaction
+from app.services.notifications import notify_user
+from app.services.split_execution import SplitExecutionError, execute_split_run
 
 
 def format_naira(kobo: int) -> str:
@@ -56,14 +58,13 @@ def process_charge_success(db: Session, data: dict, paystack: PaystackClient) ->
             return "rejected"
 
     external = get_external_account(db)
-    db.add(
-        Payin(
-            user_id=account.user_id,
-            account_id=account.id,
-            provider_reference=reference,
-            amount_kobo=amount,
-        )
+    payin = Payin(
+        user_id=account.user_id,
+        account_id=account.id,
+        provider_reference=reference,
+        amount_kobo=amount,
     )
+    db.add(payin)
     db.flush()
     post_transaction(
         db,
@@ -71,13 +72,36 @@ def process_charge_success(db: Session, data: dict, paystack: PaystackClient) ->
         reference=f"payin:{reference}",
         entries=[(account.id, amount), (external.id, -amount)],
     )
-    db.add(
-        Notification(
-            user_id=account.user_id,
+    user = db.get(User, account.user_id)
+    if user is not None:
+        notify_user(
+            db,
+            user=user,
             type="payin_received",
             title="Payment received",
             body=f"{format_naira(amount)} was received in your PaySplit account.",
         )
-    )
-    # Day 3: trigger the split run for this pay-in here.
+    # Persist the pay-in before attempting auto-split so split failures never roll back a credit.
+    db.commit()
+
+    if user is not None:
+        try:
+            execute_split_run(
+                db,
+                user=user,
+                paystack=paystack,
+                trigger="auto",
+                payin_id=payin.id,
+                input_kobo=amount,
+            )
+        except SplitExecutionError as exc:
+            if exc.status_code == 422:
+                notify_user(
+                    db,
+                    user=user,
+                    type="split_skipped",
+                    title="Auto-split skipped",
+                    body=f"Your {format_naira(amount)} payment was credited, but auto-split could not run: {exc}",
+                )
+                db.commit()
     return "credited"

@@ -56,3 +56,15 @@ def get_balance(session: Session, account_id: uuid.UUID) -> int:
         )
     )
     return int(total)
+
+
+def get_external_account(session: Session):
+    """Return the single system 'external' account (the outside world), creating it once."""
+    from app.models import Account
+
+    account = session.scalar(select(Account).where(Account.type == "external"))
+    if account is None:
+        account = Account(type="external")
+        session.add(account)
+        session.flush()
+    return account

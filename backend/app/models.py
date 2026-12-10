@@ -15,6 +15,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     MetaData,
     String,
@@ -22,6 +23,7 @@ from sqlalchemy import (
     UniqueConstraint,
     Uuid,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -82,16 +84,31 @@ class KycRecord(Base):
 
 
 class Account(Base):
-    """Ledger account. 'external' is one system account representing the outside world."""
+    """Ledger account. 'external' is one system account representing the outside world.
+
+    For a user's collection account, provider_ref is the Paystack customer code and
+    account_number / bank_name describe the Paystack dedicated virtual account.
+    """
 
     __tablename__ = "accounts"
     id: Mapped[uuid.UUID] = _pk()
     user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
     type: Mapped[str] = mapped_column(String(20))
     provider_ref: Mapped[str | None] = mapped_column(String(100))
+    account_number: Mapped[str | None] = mapped_column(String(20))
+    bank_name: Mapped[str | None] = mapped_column(String(100))
     created_at: Mapped[datetime] = _created()
     __table_args__ = (
         CheckConstraint("type IN ('collection','savings','external')", name="type"),
+        UniqueConstraint("user_id", "type", name="user_type"),
+        UniqueConstraint("account_number", name="account_number"),
+        Index(
+            "uq_accounts_one_external",
+            "type",
+            unique=True,
+            postgresql_where=text("type = 'external'"),
+            sqlite_where=text("type = 'external'"),
+        ),
     )
 
 

@@ -1,0 +1,23 @@
+name: Scheduled Salary Split Runner
+
+on:
+  schedule:
+    # Runs daily at 08:00 UTC to execute due pay-cycle rules (cycle_day <= today)
+    - cron: "0 8 * * *"
+  workflow_dispatch:
+
+jobs:
+  trigger-splits:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger PaySplit /cron/run-splits
+        env:
+          API_URL: ${{ secrets.PAYSPLIT_API_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          if [ -z "$API_URL" ] || [ -z "$CRON_SECRET" ]; then
+            echo "Set PAYSPLIT_API_URL and CRON_SECRET in GitHub Actions Secrets."
+            exit 1
+          fi
+          curl --fail-with-body -X POST "${API_URL%/}/cron/run-splits" \
+            -H "X-Cron-Secret: ${CRON_SECRET}"

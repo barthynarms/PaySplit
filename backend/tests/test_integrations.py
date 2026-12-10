@@ -107,3 +107,31 @@ def test_paystack_reference_is_url_encoded():
         return httpx.Response(200, json={"status": True, "data": {"status": "success"}})
 
     assert paystack(handler).verify_transaction("a/b c")["status"] == "success"
+
+
+def test_paystack_transfer_and_bank_methods():
+    seen = []
+
+    def handler(request):
+        seen.append((request.method, request.url.path))
+        if request.url.path == "/bank":
+            return httpx.Response(200, json={"status": True, "data": [{"name": "GTBank", "code": "058"}]})
+        if request.url.path == "/bank/resolve":
+            return httpx.Response(200, json={"status": True, "data": {"account_name": "ADA OBI"}})
+        if request.url.path == "/transferrecipient":
+            body = json.loads(request.content)
+            assert body["type"] == "nuban" and body["currency"] == "NGN"
+            return httpx.Response(200, json={"status": True, "data": {"recipient_code": "RCP_1"}})
+        if request.url.path == "/transfer":
+            body = json.loads(request.content)
+            assert body["source"] == "balance" and body["reference"] == "ref-1"
+            return httpx.Response(200, json={"status": True, "data": {"transfer_code": "TRF_1", "status": "pending"}})
+        return httpx.Response(200, json={"status": True, "data": {"status": "success"}})
+
+    client = paystack(handler)
+    assert client.list_banks()[0]["code"] == "058"
+    assert client.resolve_account(account_number="0123456789", bank_code="058")["account_name"] == "ADA OBI"
+    assert client.create_transfer_recipient(name="Ada", account_number="0123456789", bank_code="058") == "RCP_1"
+    tr = client.initiate_transfer(amount_kobo=50000, recipient_code="RCP_1", reference="ref-1", reason="PaySplit")
+    assert tr["transfer_code"] == "TRF_1"
+    assert client.verify_transfer("ref-1")["status"] == "success"

@@ -24,6 +24,15 @@ class FakePaystack:
         self.verify_data = None
         self.verify_error = None
         self.created = []
+        self.banks = [
+            {"name": "Access Bank", "code": "044", "active": True},
+            {"name": "GTBank", "code": "058", "active": True},
+        ]
+        self.resolved_account_name = "ADA OBI"
+        self.recipient_calls = []
+        self.transfer_calls = []
+        self.transfer_responses = {}
+        self.transfer_error = None
 
     def get_or_create_customer(self, **kw):
         self.created.append(kw)
@@ -36,6 +45,34 @@ class FakePaystack:
         if self.verify_error:
             raise self.verify_error
         return self.verify_data
+
+    def list_banks(self, *, country="nigeria"):
+        return self.banks
+
+    def resolve_account(self, *, account_number, bank_code):
+        return {"account_number": account_number, "account_name": self.resolved_account_name}
+
+    def create_transfer_recipient(self, *, name, account_number, bank_code):
+        self.recipient_calls.append({"name": name, "account_number": account_number, "bank_code": bank_code})
+        return f"RCP_{len(self.recipient_calls)}"
+
+    def initiate_transfer(self, *, amount_kobo, recipient_code, reference, reason):
+        self.transfer_calls.append(
+            {
+                "amount_kobo": amount_kobo,
+                "recipient_code": recipient_code,
+                "reference": reference,
+                "reason": reason,
+            }
+        )
+        if self.transfer_error is not None:
+            raise self.transfer_error
+        if reference in self.transfer_responses:
+            return self.transfer_responses[reference]
+        return {"transfer_code": f"TRF_{len(self.transfer_calls)}", "status": "pending"}
+
+    def verify_transfer(self, reference):
+        return {"reference": reference, "status": "success"}
 
 
 class FakeDojah:

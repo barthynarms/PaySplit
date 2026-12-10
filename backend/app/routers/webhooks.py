@@ -13,6 +13,7 @@ from app.deps import get_paystack
 from app.integrations.paystack import PaystackClient, PaystackError
 from app.models import WebhookEvent
 from app.services.payins import process_charge_success
+from app.services.split_execution import process_transfer_event
 from app.services.webhook_signature import verify_legacy_signature, verify_signed_header
 
 router = APIRouter(tags=["webhooks"])
@@ -78,7 +79,9 @@ def paystack_webhook(
         if event == "charge.success":
             outcome = process_charge_success(db, data, paystack)
             done = True
-        # Day 3: handle transfer.success / transfer.failed / transfer.reversed here.
+        elif event in ("transfer.success", "transfer.failed", "transfer.reversed"):
+            outcome = process_transfer_event(db, event, data)
+            done = True
         if done:
             row.processed_at = datetime.now(timezone.utc)
         db.commit()

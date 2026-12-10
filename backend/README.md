@@ -39,11 +39,25 @@ Endpoints (all JSON; send `Authorization: Bearer <Supabase access token>`):
 
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/me` | Current user (created locally on first call) |
+| GET / PATCH | `/me` | Current user (created locally on first call) & profile update |
 | POST | `/kyc/verify` | NIN/BVN + selfie: liveness check, then face match (Dojah) |
 | POST | `/accounts/setup` | After KYC: Paystack customer + dedicated account, plus savings wallet |
 | GET | `/accounts` | Your accounts and balances (from the ledger) |
-| POST | `/webhooks/paystack` | Paystack events (signature-verified, deduplicated) |
+| GET | `/banks` | List Nigerian banks (Paystack) |
+| POST | `/banks/resolve` | Resolve NUBAN account name (Paystack) |
+| GET / POST / DELETE | `/beneficiaries` | Manage payout beneficiaries & Paystack transfer recipients |
+| GET / POST / PUT / PATCH / DELETE | `/split-rules` | Manage split rules (`fixed` kobo / `percent` basis points) |
+| POST | `/split-rules/preview` | Preview split allocations without executing |
+| GET | `/splits/upcoming` | Next scheduled split date and estimated breakdown |
+| GET | `/splits/runs`, `/splits/runs/{id}` | Past split executions and transfer status details |
+| POST | `/splits/run` | Manually run the active split rule for a pay cycle |
+| POST | `/transfers/{id}/retry` | Idempotently retry a failed or pending transfer |
+| GET | `/transactions`, `/transactions/{type}/{id}` | Unified activity history and per-transaction ledger detail |
+| GET | `/transactions/{type}/{id}/receipt` | Downloadable receipt (`?format=json\|html\|txt`) |
+| GET | `/statements`, `/statements/export` | Account statement summary and CSV export |
+| GET / POST | `/notifications` | In-app notifications and mark-as-read |
+| POST | `/webhooks/paystack` | Paystack `charge.success` & `transfer.*` events (signature-verified, deduplicated) |
+| POST | `/cron/run-splits` | Scheduled pay-cycle split runner (protected by `X-Cron-Secret`) |
 
 Safety rules in the code:
 - Webhooks are verified against the raw body before anything is stored or processed.

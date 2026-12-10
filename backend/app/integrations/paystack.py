@@ -6,7 +6,9 @@ from app.config import settings
 
 
 class PaystackError(RuntimeError):
-    pass
+    def __init__(self, message: str, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class PaystackClient:
@@ -28,9 +30,15 @@ class PaystackClient:
         try:
             body = resp.json()
         except ValueError:
-            raise PaystackError(f"Paystack returned an invalid response (HTTP {resp.status_code})") from None
+            raise PaystackError(
+                f"Paystack returned an invalid response (HTTP {resp.status_code})",
+                status_code=resp.status_code,
+            ) from None
         if resp.status_code >= 400 or not body.get("status"):
-            raise PaystackError(str(body.get("message") or f"Paystack error (HTTP {resp.status_code})"))
+            raise PaystackError(
+                str(body.get("message") or f"Paystack error (HTTP {resp.status_code})"),
+                status_code=resp.status_code,
+            )
         return body
 
     def get_or_create_customer(self, *, email: str, first_name: str, last_name: str, phone: str) -> str:
@@ -53,4 +61,54 @@ class PaystackClient:
 
     def verify_transaction(self, reference: str) -> dict:
         body = self._request("GET", f"/transaction/verify/{quote(reference, safe='')}")
+        return body.get("data") or {}
+
+    def list_banks(self, *, country: str = "nigeria") -> list[dict]:
+        body = self._request("GET", "/bank", params={"country": country})
+        data = body.get("data")
+        return data if isinstance(data, list) else []
+
+    def resolve_account(self, *, account_number: str, bank_code: str) -> dict:
+        body = self._request(
+            "GET",
+            "/bank/resolve",
+            params={"account_number": account_number, "bank_code": bank_code},
+        )
+        return body.get("data") or {}
+
+    def create_transfer_recipient(self, *, name: str, account_number: str, bank_code: str) -> str:
+        body = self._request(
+            "POST",
+            "/transferrecipient",
+            json={
+                "type": "nuban",
+                "name": name,
+                "account_number": account_number,
+                "bank_code": bank_code,
+                "currency": "NGN",
+            },
+        )
+        code = (body.get("data") or {}).get("recipient_code")
+        if not code:
+            raise PaystackError("Paystack did not return a recipient code")
+        return str(code)
+
+    def initiate_transfer(
+        self, *, amount_kobo: int, recipient_code: str, reference: str, reason: str
+    ) -> dict:
+        body = self._request(
+            "POST",
+            "/transfer",
+            json={
+                "source": "balance",
+                "amount": amount_kobo,
+                "recipient": recipient_code,
+                "reference": reference,
+                "reason": reason,
+            },
+        )
+        return body.get("data") or {}
+
+    def verify_transfer(self, reference: str) -> dict:
+        body = self._request("GET", f"/transfer/verify/{quote(reference, safe='')}")
         return body.get("data") or {}

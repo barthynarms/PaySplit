@@ -23,5 +23,12 @@ class Settings(BaseSettings):
     cron_secret: str = "change-me"
     cors_origins: str = "http://localhost:5173"
 
+    resend_api_key: str = ""
+    email_from: str = "PaySplit <no-reply@paysplit.local>"
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+
 
 settings = Settings()

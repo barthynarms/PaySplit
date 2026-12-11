@@ -53,9 +53,23 @@ def _reversal_ref(
 def _paystack_transfer_ref(
     transfer: Transfer, attempt: int, *, was_failed: bool
 ) -> str:
-    if not was_failed or attempt <= 1:
-        return str(transfer.id)
-    return f"{transfer.id}-r{attempt}"
+    """Paystack reference for this dispatch's transfer request.
+
+    Paystack treats the reference as an idempotency key. When the previous
+    attempt ended ambiguously (status "pending" after a network/5xx error),
+    it may still be in flight at Paystack, so the retry must reuse that
+    attempt's reference. Only a retry of a transfer Paystack has *confirmed*
+    failed gets a fresh reference.
+
+    `attempt` is the number of the call being made now, so the attempt that
+    may still be in flight is `attempt - 1`.
+    """
+    if was_failed:
+        # Paystack confirmed the previous attempt failed (or no transfer
+        # request was ever made), so a fresh reference is safe.
+        return str(transfer.id) if attempt <= 1 else f"{transfer.id}-r{attempt}"
+    in_flight = attempt - 1
+    return str(transfer.id) if in_flight <= 1 else f"{transfer.id}-r{in_flight}"
 
 
 def _parse_transfer_id(reference: str | None) -> UUID | None:
@@ -202,11 +216,14 @@ def _dispatch_transfer(
     external: Account,
     paystack: PaystackClient,
 ) -> None:
-    beneficiary = (
-        db.get(Beneficiary, transfer.beneficiary_id)
-        if transfer.beneficiary_id
-        else None
-    )
+    beneficiary = None
+    if transfer.beneficiary_id is not None:
+        beneficiary = db.scalar(
+            select(Beneficiary).where(
+                Beneficiary.id == transfer.beneficiary_id,
+                Beneficiary.deleted_at.is_(None),
+            )
+        )
     if beneficiary is None:
         transfer.status = "failed"
         transfer.failure_reason = "Beneficiary record not found"
@@ -364,6 +381,11 @@ def execute_split_run(
         raise SplitExecutionError(str(exc), 422) from None
 
     cycle = cycle_key or current_cycle_key()
+    if cycle > current_cycle_key():
+        # A future cycle key would reserve the cycle via the unique
+        # constraint and block its real automatic split later.
+        raise SplitExecutionError("Cannot run a split for a future cycle", 422)
+
     if (
         db.scalar(
             select(SplitRun.id).where(
@@ -647,10 +669,11 @@ def process_transfer_event(
         if transfer.status == "failed":
             return "duplicate"
 
-        # A reversal after a success is a new financial event. A plain failed event
-        # arriving after success is checked with Paystack to avoid reversing a good payout.
+        # A reversal after a success is a new financial event. Either failure
+        # flavor arriving after success is checked with Paystack first to
+        # avoid reversing a good payout because of a spurious event.
         reversal_after_success = transfer.status == "success"
-        if reversal_after_success and event == "transfer.failed":
+        if reversal_after_success:
             if not reference:
                 return _flag_reconciliation(
                     db,

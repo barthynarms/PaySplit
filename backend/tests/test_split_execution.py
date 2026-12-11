@@ -2,7 +2,6 @@ import hashlib
 import hmac
 import json
 import uuid
-from datetime import datetime, timezone
 
 import pytest
 from sqlalchemy import select
@@ -301,3 +300,180 @@ def test_unverified_user_cannot_run_split(setup):
     )
     session.commit()
     assert client.post("/splits/run", headers=auth(user.id)).status_code == 403
+
+
+def test_pending_retry_after_failed_attempt_reuses_in_flight_reference(setup):
+    client, session, fake, user, collection, _, _, _ = setup
+    ext = get_external_account(session)
+    post_transaction(
+        session,
+        kind="payin",
+        reference="payin:seed-4",
+        entries=[(collection.id, 60_000_000), (ext.id, -60_000_000)],
+    )
+    session.commit()
+
+    headers = auth(user.id)
+
+    # Attempt 1 fails hard (4xx): the reservation is returned.
+    fake.transfer_error = PaystackError("bad recipient", status_code=400)
+    run = client.post("/splits/run", json={"cycle_key": "2026-08"}, headers=headers).json()
+    tr_id = run["transfers"][0]["id"]
+    assert run["transfers"][0]["status"] == "failed"
+
+    # Attempt 2 is ambiguous (network error): stays pending, reservation held.
+    fake.transfer_error = PaystackError("timeout")
+    retried = client.post(f"/transfers/{tr_id}/retry", headers=headers)
+    assert retried.status_code == 200 and retried.json()["status"] == "pending"
+
+    # Attempt 3 must reuse attempt 2's reference so Paystack cannot pay twice.
+    fake.transfer_error = None
+    fake.transfer_responses[f"{tr_id}-r2"] = {
+        "transfer_code": "TRF_ok",
+        "status": "success",
+    }
+    final = client.post(f"/transfers/{tr_id}/retry", headers=headers)
+    assert final.status_code == 200
+    assert final.json()["status"] == "success"
+    assert [c["reference"] for c in fake.transfer_calls] == [
+        tr_id,
+        f"{tr_id}-r2",
+        f"{tr_id}-r2",
+    ]
+    session.expire_all()
+    # Exactly one reservation is held: 60M - 12M savings - 10M transfer.
+    assert get_balance(session, collection.id) == 38_000_000
+
+
+def test_deleted_beneficiary_is_never_paid(setup):
+    client, session, fake, user, collection, _, ben, rule = setup
+    ext = get_external_account(session)
+    post_transaction(
+        session,
+        kind="payin",
+        reference="payin:seed-5",
+        entries=[(collection.id, 60_000_000), (ext.id, -60_000_000)],
+    )
+    session.commit()
+
+    headers = auth(user.id)
+
+    # Attempt 1 fails hard (4xx) so the transfer becomes retryable.
+    fake.transfer_error = PaystackError("bad recipient", status_code=400)
+    run = client.post("/splits/run", json={"cycle_key": "2026-07"}, headers=headers).json()
+    tr_id = run["transfers"][0]["id"]
+    assert run["transfers"][0]["status"] == "failed"
+
+    # Deletion is blocked while the beneficiary is in an active rule, so pause
+    # the rule first, then delete the beneficiary.
+    assert (
+        client.patch(f"/split-rules/{rule.id}", json={"active": False}, headers=headers).status_code
+        == 200
+    )
+    assert client.delete(f"/beneficiaries/{ben.id}", headers=headers).status_code == 200
+
+    # Reactivating the rule must be refused: its item points at a deleted beneficiary.
+    reactivate = client.patch(f"/split-rules/{rule.id}", json={"active": True}, headers=headers)
+    assert reactivate.status_code == 422
+
+    # Retrying the old transfer must not pay the deleted beneficiary either.
+    fake.transfer_error = None
+    resp = client.post(f"/transfers/{tr_id}/retry", headers=headers)
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "failed"
+    assert resp.json()["failure_reason"] == "Beneficiary record not found"
+    session.expire_all()
+    # 60M - 12M savings; the failed attempt's reservation was already returned.
+    assert get_balance(session, collection.id) == 48_000_000
+
+
+def test_reversal_after_success_is_verified_with_paystack(setup):
+    client, session, fake, user, collection, _, _, _ = setup
+    ext = get_external_account(session)
+    post_transaction(
+        session,
+        kind="payin",
+        reference="payin:seed-6",
+        entries=[(collection.id, 60_000_000), (ext.id, -60_000_000)],
+    )
+    session.commit()
+
+    headers = auth(user.id)
+    run = client.post("/splits/run", json={"cycle_key": "2026-06"}, headers=headers).json()
+    tr_id = run["transfers"][0]["id"]
+
+    wh_success = _sign_post(
+        client,
+        {
+            "event": "transfer.success",
+            "data": {
+                "id": 301,
+                "reference": tr_id,
+                "transfer_code": "TRF_1",
+                "amount": 10_000_000,
+                "currency": "NGN",
+            },
+        },
+    )
+    assert wh_success.status_code == 200 and wh_success.json() == {"status": "processed"}
+    session.expire_all()
+    assert get_balance(session, collection.id) == 38_000_000
+
+    # A spurious reversal event (Paystack verification contradicts it) must not
+    # move money: it is flagged for manual reconciliation instead.
+    fake.transfer_verify_data = {"status": "success", "amount": 10_000_000, "currency": "NGN"}
+    wh_spurious = _sign_post(
+        client,
+        {
+            "event": "transfer.reversed",
+            "data": {
+                "id": 302,
+                "reference": tr_id,
+                "transfer_code": "TRF_1",
+                "amount": 10_000_000,
+                "currency": "NGN",
+            },
+        },
+    )
+    assert wh_spurious.status_code == 200
+    assert wh_spurious.json() == {"status": "reconciliation_required"}
+    session.expire_all()
+    assert get_balance(session, collection.id) == 38_000_000
+
+    # A genuine reversal (Paystack confirms it) returns the funds.
+    fake.transfer_verify_data = {"status": "reversed", "amount": 10_000_000, "currency": "NGN"}
+    wh_reversal = _sign_post(
+        client,
+        {
+            "event": "transfer.reversed",
+            "data": {
+                "id": 303,
+                "reference": tr_id,
+                "transfer_code": "TRF_1",
+                "amount": 10_000_000,
+                "currency": "NGN",
+            },
+        },
+    )
+    assert wh_reversal.status_code == 200
+    assert wh_reversal.json() == {"status": "processed"}
+    session.expire_all()
+    assert get_balance(session, collection.id) == 48_000_000
+
+
+def test_manual_run_rejects_future_cycle_key(setup):
+    client, session, _, user, collection, _, _, _ = setup
+    ext = get_external_account(session)
+    post_transaction(
+        session,
+        kind="payin",
+        reference="payin:seed-7",
+        entries=[(collection.id, 60_000_000), (ext.id, -60_000_000)],
+    )
+    session.commit()
+
+    resp = client.post("/splits/run", json={"cycle_key": "2099-01"}, headers=auth(user.id))
+    assert resp.status_code == 422
+    session.expire_all()
+    # Nothing was executed or reserved.
+    assert get_balance(session, collection.id) == 60_000_000

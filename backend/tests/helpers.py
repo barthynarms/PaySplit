@@ -33,6 +33,7 @@ class FakePaystack:
         self.transfer_calls = []
         self.transfer_responses = {}
         self.transfer_error = None
+        self.transfer_verify_data: dict | None = {"status": "success"}
 
     def get_or_create_customer(self, **kw):
         self.created.append(kw)
@@ -72,7 +73,9 @@ class FakePaystack:
         return {"transfer_code": f"TRF_{len(self.transfer_calls)}", "status": "pending"}
 
     def verify_transfer(self, reference):
-        return {"reference": reference, "status": "success"}
+        data = dict(self.transfer_verify_data or {})
+        data.setdefault("reference", reference)
+        return data
 
 
 class FakeDojah:

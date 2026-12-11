@@ -6,7 +6,7 @@ PaySplit is an automated salary routing and savings application. A user receives
 
 - `backend/` — FastAPI API, SQLAlchemy models, Alembic migrations, Dojah KYC client, Paystack client, double-entry ledger, split calculator, and pytest suite.
 - `frontend/` — React + TypeScript + Vite web application (Dashboard, Split Rule Builder, Beneficiaries, History/Receipts/Statements, KYC & Account Setup, Settings, In-App Notifications).
-- `render.yaml` & `backend/Dockerfile` — Free-tier backend deployment definitions (runs `alembic upgrade head` on startup).
+- `backend/vercel.json` & `backend/api/index.py` — Vercel (free Hobby) serverless deployment for the API; `backend/Dockerfile` is the container alternative (runs `alembic upgrade head` on startup).
 - `.github/workflows/run-splits.yml` — Scheduled daily cron job calling `POST /cron/run-splits`.
 - `TOOL_CHOICES.md` — Detailed rationale for languages, frameworks, sandboxes, and hosting platforms.
 
@@ -75,44 +75,43 @@ Open `http://localhost:5173`.
 
 ### Step 1: Supabase (Auth + PostgreSQL)
 1. Create a free Supabase project at [supabase.com](https://supabase.com).
-2. Copy **Project URL** (`SUPABASE_URL` / `VITE_SUPABASE_URL`), **anon public key** (`VITE_SUPABASE_ANON_KEY`), and the Postgres **Connection string** (`DATABASE_URL`, using the `postgresql+psycopg://...` scheme).
+2. Copy **Project URL** (`SUPABASE_URL` / `VITE_SUPABASE_URL`), **anon public key** (`VITE_SUPABASE_ANON_KEY`), and the Postgres **Connection string** (`DATABASE_URL`, using the `postgresql+psycopg://...` scheme — prefer the **Session pooler** URI, port 5432, so it works over IPv4).
 3. In **Authentication → URL Configuration**, add your deployed Vercel URL to **Site URL** and **Redirect URLs**.
 
-### Step 2: Deploy Backend on Render (Free Web Service)
-1. Create a new **Web Service** on [render.com](https://render.com) connected to this GitHub repository (or deploy using `render.yaml`).
-2. Set **Root Directory** to `backend`, **Build Command** to `pip install -r requirements.txt`, and **Start Command** to:
-   ```bash
-   alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT
-   ```
-3. Configure Environment Variables on Render:
-   - `DATABASE_URL`
+### Step 2: Deploy the API on Vercel (Free Hobby)
+1. Import the repo at [vercel.com](https://vercel.com) → **Add New → Project**, set **Root Directory** to `backend` and **Framework Preset** to `Other`. The Python serverless function (`backend/api/index.py`) and its routing (`backend/vercel.json`) are auto-detected.
+2. Configure Environment Variables (Project → Settings → Environment Variables):
+   - `DATABASE_URL` (Supabase **Session pooler** connection string with the `postgresql+psycopg://` scheme)
    - `SUPABASE_URL`
    - `SUPABASE_JWT_SECRET` (only if using legacy HS256 JWTs)
    - `PAYSTACK_SECRET_KEY` (Paystack Test Secret Key)
    - `PAYSTACK_WEBHOOK_SECRET` (optional `whsec_...` signing secret)
-   - `PAYSTACK_PREFERRED_BANK=test-bank`
-   - `PAYSTACK_VERIFY_CHARGES=true` (set `false` only if simulating fake webhooks via `scripts/simulate_paystack_webhook.py`)
-   - `DOJAH_APP_ID` & `DOJAH_SECRET_KEY`
-   - `DOJAH_BASE_URL=https://sandbox.dojah.io`
+   - `DOJAH_APP_ID` & `DOJAH_SECRET_KEY` (`DOJAH_BASE_URL` defaults to the sandbox)
    - `CRON_SECRET` (random secret string)
-   - `CORS_ORIGINS=https://<your-vercel-app>.vercel.app`
+   - `CORS_ORIGINS=https://<your-web-app>.vercel.app`
    - Optional email alerts: `RESEND_API_KEY` + `EMAIL_FROM` (or `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`)
-4. Once deployed, confirm `https://<your-api>.onrender.com/health` returns `{"status":"ok"}`.
+3. Run the database migrations once from your machine (serverless functions can't):
+   ```bash
+   cd backend
+   export DATABASE_URL="<the production connection string>"
+   alembic upgrade head
+   ```
+4. Once deployed, confirm `https://<your-api>.vercel.app/health` returns `{"status":"ok"}`.
 5. In **Paystack Dashboard → Settings → API Keys & Webhooks**, set the **Test Webhook URL** to:
-   `https://<your-api>.onrender.com/webhooks/paystack`
+   `https://<your-api>.vercel.app/webhooks/paystack`
 
 ### Step 3: Deploy Frontend on Vercel (Free Hobby)
 1. Import the repo in [vercel.com](https://vercel.com) and set **Root Directory** to `frontend`.
 2. Add Environment Variables:
-   - `VITE_API_URL=https://<your-api>.onrender.com`
+   - `VITE_API_URL=https://<your-api>.vercel.app`
    - `VITE_SUPABASE_URL=https://<your-project>.supabase.co`
    - `VITE_SUPABASE_ANON_KEY=<your-anon-key>`
 3. Deploy (SPA routes are handled by `frontend/vercel.json`).
 
 ### Step 4: Enable Scheduled Splits (GitHub Actions Cron)
 1. In your GitHub repository → **Settings → Secrets and variables → Actions**, add:
-   - `PAYSPLIT_API_URL` = `https://<your-api>.onrender.com`
-   - `CRON_SECRET` = same value configured on Render
+   - `PAYSPLIT_API_URL` = `https://<your-api>.vercel.app`
+   - `CRON_SECRET` = same value configured on Vercel
 2. The workflow in `.github/workflows/run-splits.yml` runs daily at `08:00 UTC` (and can also be triggered manually via **Actions → Scheduled Salary Split Runner → Run workflow**).
 
 ---
@@ -129,7 +128,7 @@ Open `http://localhost:5173`.
    - Open **Verification & Account**, submit a sandbox NIN/BVN + webcam/uploaded selfie (`POST /kyc/verify`), and verify `KYC Verified` status.
    - Provision the Paystack Dedicated Virtual Account + Savings Wallet (`POST /accounts/setup`).
 4. **Simulated Salary Pay-In & Auto-Split (`2:45–3:45`)**
-   - Trigger a Paystack test transfer to the dedicated virtual account (or run `python -m scripts.simulate_paystack_webhook --account <DVA> --naira 600000 --url https://<your-api>.onrender.com/webhooks/paystack` with `PAYSTACK_VERIFY_CHARGES=false`).
+   - Trigger a Paystack test transfer to the dedicated virtual account (or run `python -m scripts.simulate_paystack_webhook --account <DVA> --naira 600000 --url https://<your-api>.vercel.app/webhooks/paystack` with `PAYSTACK_VERIFY_CHARGES=false`).
    - Refresh the **Dashboard**: show the incoming pay-in credited, automatic split executed, Savings Wallet balance increased, and collection account holding only the unallocated remainder.
 5. **History, Double-Entry Ledger, Receipts, Statements & Notifications (`3:45–4:45`)**
    - Open the **Notification Bell** to show in-app alerts (`Payment received`, `Split completed`).

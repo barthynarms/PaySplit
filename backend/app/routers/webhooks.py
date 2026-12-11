@@ -23,7 +23,9 @@ async def raw_body(request: Request) -> bytes:
     return await request.body()
 
 
-def _signature_ok(raw: bytes, new_header: str | None, legacy_header: str | None) -> bool:
+def _signature_ok(
+    raw: bytes, new_header: str | None, legacy_header: str | None
+) -> bool:
     if new_header and settings.paystack_webhook_secret:
         if verify_signed_header(raw, new_header, [settings.paystack_webhook_secret]):
             return True
@@ -61,7 +63,11 @@ def paystack_webhook(
 
     # 2. Store first, so a replay is harmless and nothing is lost if processing fails.
     ref = _event_ref(event, data, raw)
-    row = db.scalar(select(WebhookEvent).where(WebhookEvent.provider == "paystack", WebhookEvent.event_ref == ref))
+    row = db.scalar(
+        select(WebhookEvent).where(
+            WebhookEvent.provider == "paystack", WebhookEvent.event_ref == ref
+        )
+    )
     if row is not None and row.processed_at is not None:
         return {"status": "duplicate"}
     if row is None:
@@ -80,7 +86,7 @@ def paystack_webhook(
             outcome = process_charge_success(db, data, paystack)
             done = True
         elif event in ("transfer.success", "transfer.failed", "transfer.reversed"):
-            outcome = process_transfer_event(db, event, data)
+            outcome = process_transfer_event(db, event, data, paystack)
             done = True
         if done:
             row.processed_at = datetime.now(timezone.utc)

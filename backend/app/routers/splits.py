@@ -128,8 +128,13 @@ def _serialize_run(db: Session, run: SplitRun, *, include_details: bool = False)
 
 
 def _next_cycle_date(today: date, cycle_day: int, already_ran_current: bool) -> date:
-    if not already_ran_current and today.day <= cycle_day:
-        return date(today.year, today.month, cycle_day)
+    if not already_ran_current:
+        # The current cycle has not run yet: the cron job executes it as soon as
+        # the cycle day is reached, so the next run is this month's cycle day —
+        # or today, when that day has already passed.
+        if today.day <= cycle_day:
+            return date(today.year, today.month, cycle_day)
+        return today
     if today.month == 12:
         return date(today.year + 1, 1, cycle_day)
     return date(today.year, today.month + 1, cycle_day)

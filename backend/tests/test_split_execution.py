@@ -10,7 +10,16 @@ from sqlalchemy import select
 from app.config import settings
 from app.deps import get_paystack
 from app.integrations.paystack import PaystackError
-from app.models import Account, Beneficiary, Notification, SplitRule, SplitRuleItem, SplitRun, Transfer, User
+from app.models import (
+    Account,
+    Beneficiary,
+    Notification,
+    SplitRule,
+    SplitRuleItem,
+    SplitRun,
+    Transfer,
+    User,
+)
 from app.services.ledger import get_balance, get_external_account, post_transaction
 from tests.helpers import FakePaystack, auth
 
@@ -28,10 +37,17 @@ def setup(client, session, monkeypatch):
     app.dependency_overrides[get_paystack] = lambda: fake
 
     uid = uuid.uuid4()
-    user = User(id=uid, email="ada@example.com", full_name="Ada Obi", kyc_status="verified")
+    user = User(
+        id=uid, email="ada@example.com", full_name="Ada Obi", kyc_status="verified"
+    )
     session.add(user)
     session.flush()
-    collection = Account(user_id=uid, type="collection", account_number="9930000123", bank_name="Test Bank")
+    collection = Account(
+        user_id=uid,
+        type="collection",
+        account_number="9930000123",
+        bank_name="Test Bank",
+    )
     savings = Account(user_id=uid, type="savings")
     ben = Beneficiary(
         user_id=uid,
@@ -124,7 +140,13 @@ def test_manual_split_moves_savings_dispatches_transfer_and_blocks_double_run(se
         client,
         {
             "event": "transfer.success",
-            "data": {"id": 101, "reference": tr_id, "transfer_code": "TRF_1"},
+            "data": {
+                "id": 101,
+                "reference": tr_id,
+                "transfer_code": "TRF_1",
+                "amount": 10_000_000,
+                "currency": "NGN",
+            },
         },
     )
     assert wh.status_code == 200 and wh.json() == {"status": "processed"}
@@ -132,7 +154,9 @@ def test_manual_split_moves_savings_dispatches_transfer_and_blocks_double_run(se
     run_detail = client.get(f"/splits/runs/{body['id']}", headers=headers).json()
     assert run_detail["status"] == "completed"
     assert run_detail["transfers"][0]["status"] == "success"
-    notifs = session.scalars(select(Notification).where(Notification.user_id == user.id)).all()
+    notifs = session.scalars(
+        select(Notification).where(Notification.user_id == user.id)
+    ).all()
     assert any(n.type == "split_completed" for n in notifs)
 
 
@@ -148,7 +172,9 @@ def test_transfer_failure_reverses_ledger_and_retry_succeeds(setup):
     session.commit()
 
     headers = auth(user.id)
-    run = client.post("/splits/run", json={"cycle_key": "2026-10"}, headers=headers).json()
+    run = client.post(
+        "/splits/run", json={"cycle_key": "2026-10"}, headers=headers
+    ).json()
     tr_id = run["transfers"][0]["id"]
 
     # Transfer fails asynchronously via webhook -> money returns to collection
@@ -156,7 +182,13 @@ def test_transfer_failure_reverses_ledger_and_retry_succeeds(setup):
         client,
         {
             "event": "transfer.failed",
-            "data": {"id": 202, "reference": tr_id, "reason": "Insufficient balance"},
+            "data": {
+                "id": 202,
+                "reference": tr_id,
+                "reason": "Insufficient balance",
+                "amount": 10_000_000,
+                "currency": "NGN",
+            },
         },
     )
     assert wh.status_code == 200 and wh.json() == {"status": "processed"}
@@ -168,7 +200,13 @@ def test_transfer_failure_reverses_ledger_and_retry_succeeds(setup):
         client,
         {
             "event": "transfer.reversed",
-            "data": {"id": 203, "reference": tr_id, "reason": "Reversed"},
+            "data": {
+                "id": 203,
+                "reference": tr_id,
+                "reason": "Reversed",
+                "amount": 10_000_000,
+                "currency": "NGN",
+            },
         },
     )
     assert wh2.status_code == 200 and wh2.json() == {"status": "duplicate"}
@@ -177,7 +215,10 @@ def test_transfer_failure_reverses_ledger_and_retry_succeeds(setup):
 
     # Retry succeeds and debits collection back down to 38M
     retry_ref = f"{tr_id}-r2"
-    fake.transfer_responses[retry_ref] = {"transfer_code": "TRF_retry", "status": "success"}
+    fake.transfer_responses[retry_ref] = {
+        "transfer_code": "TRF_retry",
+        "status": "success",
+    }
     retried = client.post(f"/transfers/{tr_id}/retry", headers=headers)
     assert retried.status_code == 200
     assert retried.json()["status"] == "success"
@@ -199,7 +240,9 @@ def test_transient_transfer_error_keeps_pending_and_reuses_same_reference(setup)
 
     fake.transfer_error = PaystackError("timeout")
     headers = auth(user.id)
-    run = client.post("/splits/run", json={"cycle_key": "2026-09"}, headers=headers).json()
+    run = client.post(
+        "/splits/run", json={"cycle_key": "2026-09"}, headers=headers
+    ).json()
     tr_id = run["transfers"][0]["id"]
     assert run["transfers"][0]["status"] == "pending"
 
@@ -235,7 +278,9 @@ def test_payin_webhook_triggers_auto_split_and_cron_skips_completed(setup):
     assert wh.status_code == 200 and wh.json() == {"status": "credited"}
     session.expire_all()
     assert get_balance(session, savings.id) == 10_000_000  # 20% of 50M
-    assert get_balance(session, collection.id) == 30_000_000  # 50M - 10M savings - 10M transfer
+    assert (
+        get_balance(session, collection.id) == 30_000_000
+    )  # 50M - 10M savings - 10M transfer
 
     # Cron endpoint requires valid secret and skips cycle already run
     assert client.post("/cron/run-splits").status_code == 401

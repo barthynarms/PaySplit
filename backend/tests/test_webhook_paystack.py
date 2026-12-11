@@ -185,3 +185,46 @@ def test_new_style_signature_header_is_accepted(setup, monkeypatch):
         headers={"content-type": "application/json", "paystack-signature": f"t={t},v1=whk_1:{sig}"},
     )
     assert resp.status_code == 200 and resp.json()["status"] == "credited"
+
+@pytest.mark.parametrize("status_code", [403, 404, 409, 422])
+def test_auto_split_failure_does_not_reverse_successful_payin(
+    setup, monkeypatch, status_code
+):
+    from app.services import payins as payins_service
+    from app.services.split_execution import SplitExecutionError
+
+    client, session, fake, user, collection = setup
+    ok_verify(fake)
+
+    def fail_split(*args, **kwargs):
+        raise SplitExecutionError("Simulated split failure", status_code)
+
+    monkeypatch.setattr(
+        payins_service,
+        "execute_split_run",
+        fail_split,
+    )
+
+    response = post(client, event())
+
+    # The successful payment must still be acknowledged.
+    assert response.status_code == 200
+    assert response.json() == {"status": "credited"}
+
+    session.expire_all()
+
+    # The pay-in must remain recorded.
+    assert payins(session) == 1
+    assert get_balance(session, collection.id) == 5_000_000
+
+    # The user must receive a notification about the failed split.
+    notification = session.scalar(
+        select(Notification).where(
+            Notification.user_id == user.id,
+            Notification.type == "split_skipped",
+        )
+    )
+
+    assert notification is not None
+    assert notification.title == "Automatic split not completed"
+    assert "successfully credited" in notification.body

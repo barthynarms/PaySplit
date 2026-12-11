@@ -1,4 +1,5 @@
-"""Split execution, Paystack transfer dispatch, retries, and transfer webhook reconciliation."""
+"""Split execution, Paystack transfer dispatch, retries, and webhook reconciliation."""
+
 from datetime import datetime, timezone
 from uuid import UUID
 
@@ -32,14 +33,26 @@ def current_cycle_key(now: datetime | None = None) -> str:
 
 
 def _debit_ref(transfer: Transfer, attempt: int) -> str:
-    return f"transfer:{transfer.id}" if attempt <= 1 else f"transfer:{transfer.id}:{attempt}"
+    return (
+        f"transfer:{transfer.id}"
+        if attempt <= 1
+        else f"transfer:{transfer.id}:{attempt}"
+    )
 
 
-def _reversal_ref(transfer: Transfer, attempt: int) -> str:
-    return f"transfer_rev:{transfer.id}:{max(attempt, 1)}"
+def _reversal_ref(
+    transfer: Transfer,
+    attempt: int,
+    *,
+    suffix: str | None = None,
+) -> str:
+    reference = f"transfer_rev:{transfer.id}:{max(attempt, 1)}"
+    return f"{reference}:{suffix}" if suffix else reference
 
 
-def _paystack_transfer_ref(transfer: Transfer, attempt: int, *, was_failed: bool) -> str:
+def _paystack_transfer_ref(
+    transfer: Transfer, attempt: int, *, was_failed: bool
+) -> str:
     if not was_failed or attempt <= 1:
         return str(transfer.id)
     return f"{transfer.id}-r{attempt}"
@@ -51,7 +64,7 @@ def _parse_transfer_id(reference: str | None) -> UUID | None:
     raw_id = reference.split("-r", 1)[0]
     try:
         return UUID(raw_id)
-    except ValueError:
+    except (TypeError, ValueError):
         return None
 
 
@@ -61,21 +74,34 @@ def _reverse_transfer_ledger(
     transfer: Transfer,
     collection: Account,
     external: Account,
+    suffix: str | None = None,
 ) -> None:
+    """Return reserved funds once for this attempt.
+
+    The optional suffix is used when a transfer was first treated as successful,
+    then Paystack later confirms that it was reversed. That is a distinct ledger
+    event from an earlier failure notification for the same attempt.
+    """
     post_transaction(
         db,
         kind="split_transfer_reversal",
-        reference=_reversal_ref(transfer, transfer.attempts),
-        entries=[(collection.id, transfer.amount_kobo), (external.id, -transfer.amount_kobo)],
+        reference=_reversal_ref(transfer, transfer.attempts, suffix=suffix),
+        entries=[
+            (collection.id, transfer.amount_kobo),
+            (external.id, -transfer.amount_kobo),
+        ],
     )
 
 
 def _recompute_run_status(db: Session, split_run: SplitRun) -> str:
-    transfers = list(db.scalars(select(Transfer).where(Transfer.split_run_id == split_run.id)))
+    transfers = list(
+        db.scalars(select(Transfer).where(Transfer.split_run_id == split_run.id))
+    )
     if not transfers:
         split_run.status = "completed"
         return split_run.status
-    statuses = {t.status for t in transfers}
+
+    statuses = {transfer.status for transfer in transfers}
     if "pending" in statuses or "processing" in statuses:
         split_run.status = "processing"
     elif statuses == {"success"}:
@@ -98,6 +124,74 @@ def _recompute_run_status(db: Session, split_run: SplitRun) -> str:
     return split_run.status
 
 
+def _notify_transfer_failed(
+    db: Session,
+    *,
+    user: User,
+    transfer: Transfer,
+    message: str,
+) -> None:
+    beneficiary = (
+        db.get(Beneficiary, transfer.beneficiary_id)
+        if transfer.beneficiary_id
+        else None
+    )
+    target = beneficiary.name if beneficiary else "beneficiary"
+    notify_user(
+        db,
+        user=user,
+        type="transfer_failed",
+        title="Transfer failed",
+        body=f"Transfer to {target} failed: {message}",
+    )
+
+
+def _flag_reconciliation(
+    db: Session,
+    *,
+    user: User,
+    transfer: Transfer,
+    message: str,
+) -> str:
+    transfer.failure_reason = message
+    notify_user(
+        db,
+        user=user,
+        type="transfer_reconciliation",
+        title="Transfer requires reconciliation",
+        body=(
+            "We received transfer information that could not be safely matched "
+            "to our records. Please contact support."
+        ),
+    )
+    return "reconciliation_required"
+
+
+def _webhook_details_match(transfer: Transfer, data: dict) -> bool:
+    """Check the money fields supplied by Paystack before changing the ledger."""
+    amount = data.get("amount")
+    currency = data.get("currency")
+    try:
+        amount_matches = amount is not None and int(amount) == transfer.amount_kobo
+    except (TypeError, ValueError):
+        amount_matches = False
+    return amount_matches and currency == "NGN"
+
+
+def _verified_transfer_matches(
+    transfer: Transfer, reference: str, verified: dict
+) -> bool:
+    try:
+        amount_matches = int(verified.get("amount")) == transfer.amount_kobo
+    except (TypeError, ValueError):
+        amount_matches = False
+    return (
+        str(verified.get("reference") or "") == reference
+        and amount_matches
+        and str(verified.get("currency") or "").upper() == "NGN"
+    )
+
+
 def _dispatch_transfer(
     db: Session,
     *,
@@ -108,7 +202,11 @@ def _dispatch_transfer(
     external: Account,
     paystack: PaystackClient,
 ) -> None:
-    beneficiary = db.get(Beneficiary, transfer.beneficiary_id) if transfer.beneficiary_id else None
+    beneficiary = (
+        db.get(Beneficiary, transfer.beneficiary_id)
+        if transfer.beneficiary_id
+        else None
+    )
     if beneficiary is None:
         transfer.status = "failed"
         transfer.failure_reason = "Beneficiary record not found"
@@ -128,9 +226,7 @@ def _dispatch_transfer(
     except PaystackError as exc:
         if exc.status_code is not None and 400 <= exc.status_code < 500:
             transfer.status = "failed"
-            transfer.failure_reason = str(exc)
-        else:
-            transfer.failure_reason = str(exc)
+        transfer.failure_reason = str(exc)
         db.commit()
         return
 
@@ -140,7 +236,10 @@ def _dispatch_transfer(
             db,
             kind="split_transfer",
             reference=_debit_ref(transfer, next_attempt),
-            entries=[(collection.id, -transfer.amount_kobo), (external.id, transfer.amount_kobo)],
+            entries=[
+                (collection.id, -transfer.amount_kobo),
+                (external.id, transfer.amount_kobo),
+            ],
         )
 
     transfer.attempts = next_attempt
@@ -158,17 +257,13 @@ def _dispatch_transfer(
         if exc.status_code is not None and 400 <= exc.status_code < 500:
             transfer.status = "failed"
             transfer.failure_reason = str(exc)
-            _reverse_transfer_ledger(db, transfer=transfer, collection=collection, external=external)
-            notify_user(
-                db,
-                user=user,
-                type="transfer_failed",
-                title="Transfer failed",
-                body=f"Transfer to {beneficiary.name} failed: {transfer.failure_reason}",
+            _reverse_transfer_ledger(
+                db, transfer=transfer, collection=collection, external=external
             )
+            _notify_transfer_failed(db, user=user, transfer=transfer, message=str(exc))
         else:
-            # Ambiguous network/5xx failure: keep status 'pending' and keep ledger debit
-            # so a retry reuses the same Paystack reference idempotently.
+            # A network/5xx response is ambiguous. Keep the reservation and pending
+            # state so a retry uses the same Paystack reference and cannot pay twice.
             transfer.status = "pending"
             transfer.failure_reason = str(exc)
         db.commit()
@@ -176,6 +271,7 @@ def _dispatch_transfer(
 
     if data.get("transfer_code"):
         transfer.provider_transfer_code = str(data["transfer_code"])
+
     remote_status = str(data.get("status") or "pending").lower()
     if remote_status == "success":
         transfer.status = "success"
@@ -183,13 +279,11 @@ def _dispatch_transfer(
     elif remote_status in ("failed", "reversed"):
         transfer.status = "failed"
         transfer.failure_reason = str(data.get("reason") or f"Transfer {remote_status}")
-        _reverse_transfer_ledger(db, transfer=transfer, collection=collection, external=external)
-        notify_user(
-            db,
-            user=user,
-            type="transfer_failed",
-            title="Transfer failed",
-            body=f"Transfer to {beneficiary.name} failed: {transfer.failure_reason}",
+        _reverse_transfer_ledger(
+            db, transfer=transfer, collection=collection, external=external
+        )
+        _notify_transfer_failed(
+            db, user=user, transfer=transfer, message=transfer.failure_reason
         )
     else:
         transfer.status = "processing"
@@ -209,15 +303,18 @@ def execute_split_run(
 ) -> SplitRun:
     """Execute the user's active split rule for a pay cycle."""
     if user.kyc_status != "verified":
-        raise SplitExecutionError("Complete identity verification before disbursing funds", 403)
+        raise SplitExecutionError(
+            "Complete identity verification before disbursing funds", 403
+        )
 
     accounts = {
-        a.type: a
-        for a in db.scalars(select(Account).where(Account.user_id == user.id))
+        account.type: account
+        for account in db.scalars(select(Account).where(Account.user_id == user.id))
     }
     collection = accounts.get("collection")
     if collection is None:
         raise SplitExecutionError("Set up your PaySplit accounts first", 404)
+
     savings = accounts.get("savings")
     if savings is None:
         savings = Account(user_id=user.id, type="savings")
@@ -225,7 +322,9 @@ def execute_split_run(
         db.flush()
 
     rule = db.scalar(
-        select(SplitRule).where(SplitRule.user_id == user.id, SplitRule.active.is_(True))
+        select(SplitRule).where(
+            SplitRule.user_id == user.id, SplitRule.active.is_(True)
+        )
     )
     if rule is None:
         raise SplitExecutionError("No active split rule found", 404)
@@ -243,7 +342,9 @@ def execute_split_run(
     balance = get_balance(db, collection.id)
     amount = balance if input_kobo is None else input_kobo
     if amount <= 0 or balance < amount:
-        raise SplitExecutionError("Insufficient collection account balance for split", 422)
+        raise SplitExecutionError(
+            "Insufficient collection account balance for split", 422
+        )
 
     try:
         split_result = calculate_split(
@@ -265,7 +366,9 @@ def execute_split_run(
     cycle = cycle_key or current_cycle_key()
     if (
         db.scalar(
-            select(SplitRun.id).where(SplitRun.user_id == user.id, SplitRun.cycle_key == cycle)
+            select(SplitRun.id).where(
+                SplitRun.user_id == user.id, SplitRun.cycle_key == cycle
+            )
         )
         is not None
     ):
@@ -285,25 +388,30 @@ def execute_split_run(
         db.flush()
     except IntegrityError:
         db.rollback()
-        raise SplitExecutionError(f"Split already executed for cycle {cycle}", 409) from None
+        raise SplitExecutionError(
+            f"Split already executed for cycle {cycle}", 409
+        ) from None
 
     item_by_id = {str(item.id): item for item in items}
     transfers: list[Transfer] = []
-    for alloc in split_result.allocations:
-        item = item_by_id[alloc.item_id]
+    for allocation in split_result.allocations:
+        item = item_by_id[allocation.item_id]
         if item.destination == "savings":
             post_transaction(
                 db,
                 kind="savings_move",
                 reference=f"savings:{split_run.id}:{item.id}",
-                entries=[(collection.id, -alloc.amount_kobo), (savings.id, alloc.amount_kobo)],
+                entries=[
+                    (collection.id, -allocation.amount_kobo),
+                    (savings.id, allocation.amount_kobo),
+                ],
             )
         else:
             transfer = Transfer(
                 split_run_id=split_run.id,
                 rule_item_id=item.id,
                 beneficiary_id=item.beneficiary_id,
-                amount_kobo=alloc.amount_kobo,
+                amount_kobo=allocation.amount_kobo,
                 status="pending",
             )
             db.add(transfer)
@@ -344,9 +452,11 @@ def retry_transfer(
     user: User,
     paystack: PaystackClient,
 ) -> Transfer:
-    """Safely retry a failed or pending transfer without ever paying twice."""
+    """Retry a failed or pending transfer using Paystack's reference idempotency."""
     if user.kyc_status != "verified":
-        raise SplitExecutionError("Complete identity verification before retrying transfers", 403)
+        raise SplitExecutionError(
+            "Complete identity verification before retrying transfers", 403
+        )
     if transfer.status not in ("failed", "pending"):
         raise SplitExecutionError(
             f"Only failed or pending transfers can be retried (current status: {transfer.status})",
@@ -363,8 +473,13 @@ def retry_transfer(
     if collection is None:
         raise SplitExecutionError("Collection account not found", 404)
 
-    if transfer.status == "failed" and get_balance(db, collection.id) < transfer.amount_kobo:
-        raise SplitExecutionError("Insufficient collection balance to retry transfer", 422)
+    if (
+        transfer.status == "failed"
+        and get_balance(db, collection.id) < transfer.amount_kobo
+    ):
+        raise SplitExecutionError(
+            "Insufficient collection balance to retry transfer", 422
+        )
 
     external = get_external_account(db)
     _dispatch_transfer(
@@ -390,16 +505,33 @@ def retry_transfer(
     return transfer
 
 
-def process_transfer_event(db: Session, event: str, data: dict) -> str:
-    """Reconcile Paystack transfer.success / transfer.failed / transfer.reversed webhooks."""
+def process_transfer_event(
+    db: Session,
+    event: str,
+    data: dict,
+    paystack: PaystackClient,
+) -> str:
+    """Safely reconcile Paystack transfer webhooks against the local ledger.
+
+    The transfer row is locked while processing so simultaneous webhook deliveries
+    cannot both create ledger movements for the same transfer.
+    """
+    reference = str(data.get("reference") or "")
+    transfer_id = _parse_transfer_id(reference)
+
     transfer = None
-    tid = _parse_transfer_id(data.get("reference"))
-    if tid is not None:
-        transfer = db.get(Transfer, tid)
+    if transfer_id is not None:
+        transfer = db.scalar(
+            select(Transfer).where(Transfer.id == transfer_id).with_for_update()
+        )
+
     if transfer is None and data.get("transfer_code"):
         transfer = db.scalar(
-            select(Transfer).where(Transfer.provider_transfer_code == str(data["transfer_code"]))
+            select(Transfer)
+            .where(Transfer.provider_transfer_code == str(data["transfer_code"]))
+            .with_for_update()
         )
+
     if transfer is None:
         return "ignored"
 
@@ -408,13 +540,98 @@ def process_transfer_event(db: Session, event: str, data: dict) -> str:
     if split_run is None or user is None:
         return "ignored"
 
+    # The UUID portion must identify this transfer. Paystack transfer_code is also
+    # checked when we have already stored one, which helps reject stale attempts.
+    if reference and _parse_transfer_id(reference) != transfer.id:
+        return "stale"
+
+    incoming_transfer_code = data.get("transfer_code")
+    if (
+        incoming_transfer_code
+        and transfer.provider_transfer_code
+        and str(incoming_transfer_code) != str(transfer.provider_transfer_code)
+    ):
+        return "stale"
+
+    if not _webhook_details_match(transfer, data):
+        return _flag_reconciliation(
+            db,
+            user=user,
+            transfer=transfer,
+            message=(
+                "Transfer webhook amount or currency did not match the recorded transfer. "
+                "Manual reconciliation required."
+            ),
+        )
+
     if event == "transfer.success":
         if transfer.status == "success":
             return "duplicate"
+
+        was_previously_failed = transfer.status == "failed"
+        if was_previously_failed:
+            # A failure may have been processed before a later success notification.
+            # Verify directly with Paystack before recording a second debit.
+            if not reference:
+                return _flag_reconciliation(
+                    db,
+                    user=user,
+                    transfer=transfer,
+                    message="Conflicting success event did not include a transfer reference.",
+                )
+
+            verified = paystack.verify_transfer(reference)
+            if not _verified_transfer_matches(transfer, reference, verified):
+                return _flag_reconciliation(
+                    db,
+                    user=user,
+                    transfer=transfer,
+                    message="Paystack verification did not match the recorded transfer.",
+                )
+
+            if str(verified.get("status") or "").lower() != "success":
+                return _flag_reconciliation(
+                    db,
+                    user=user,
+                    transfer=transfer,
+                    message=(
+                        "Paystack verification did not confirm success. "
+                        "Manual reconciliation required."
+                    ),
+                )
+
+            collection = db.scalar(
+                select(Account).where(
+                    Account.user_id == user.id,
+                    Account.type == "collection",
+                )
+            )
+            if collection is None:
+                return _flag_reconciliation(
+                    db,
+                    user=user,
+                    transfer=transfer,
+                    message="Collection account missing during transfer reconciliation.",
+                )
+
+            external = get_external_account(db)
+            # The earlier failure event returned the reservation. This new, uniquely
+            # referenced transaction records the payout now confirmed by Paystack.
+            post_transaction(
+                db,
+                kind="split_transfer_reconciliation",
+                reference=f"transfer_reconcile_success:{transfer.id}:{transfer.attempts}",
+                entries=[
+                    (collection.id, -transfer.amount_kobo),
+                    (external.id, transfer.amount_kobo),
+                ],
+            )
+
         transfer.status = "success"
         transfer.failure_reason = None
-        if data.get("transfer_code"):
-            transfer.provider_transfer_code = str(data["transfer_code"])
+        if incoming_transfer_code:
+            transfer.provider_transfer_code = str(incoming_transfer_code)
+
         final_status = _recompute_run_status(db, split_run)
         if final_status == "completed":
             notify_user(
@@ -424,28 +641,69 @@ def process_transfer_event(db: Session, event: str, data: dict) -> str:
                 title="Split completed",
                 body=f"Your {split_run.cycle_key} salary split completed successfully.",
             )
-        return "processed"
+        return "reconciled" if was_previously_failed else "processed"
 
     if event in ("transfer.failed", "transfer.reversed"):
         if transfer.status == "failed":
             return "duplicate"
+
+        # A reversal after a success is a new financial event. A plain failed event
+        # arriving after success is checked with Paystack to avoid reversing a good payout.
+        reversal_after_success = transfer.status == "success"
+        if reversal_after_success and event == "transfer.failed":
+            if not reference:
+                return _flag_reconciliation(
+                    db,
+                    user=user,
+                    transfer=transfer,
+                    message="Conflicting failure event did not include a transfer reference.",
+                )
+            verified = paystack.verify_transfer(reference)
+            if not _verified_transfer_matches(transfer, reference, verified):
+                return _flag_reconciliation(
+                    db,
+                    user=user,
+                    transfer=transfer,
+                    message="Paystack verification did not match the recorded transfer.",
+                )
+            verified_status = str(verified.get("status") or "").lower()
+            if verified_status not in ("failed", "reversed"):
+                return _flag_reconciliation(
+                    db,
+                    user=user,
+                    transfer=transfer,
+                    message="Paystack has not confirmed that the successful transfer failed.",
+                )
+
+        collection = db.scalar(
+            select(Account).where(
+                Account.user_id == user.id, Account.type == "collection"
+            )
+        )
+        if collection is None:
+            return _flag_reconciliation(
+                db,
+                user=user,
+                transfer=transfer,
+                message="Collection account missing while returning transfer funds.",
+            )
+
+        external = get_external_account(db)
+        _reverse_transfer_ledger(
+            db,
+            transfer=transfer,
+            collection=collection,
+            external=external,
+            suffix="after_success" if reversal_after_success else None,
+        )
         transfer.status = "failed"
         transfer.failure_reason = str(data.get("reason") or event)
-        collection = db.scalar(
-            select(Account).where(Account.user_id == user.id, Account.type == "collection")
-        )
-        if collection is not None:
-            external = get_external_account(db)
-            _reverse_transfer_ledger(db, transfer=transfer, collection=collection, external=external)
         _recompute_run_status(db, split_run)
-        beneficiary = db.get(Beneficiary, transfer.beneficiary_id) if transfer.beneficiary_id else None
-        target = beneficiary.name if beneficiary else "beneficiary"
-        notify_user(
+        _notify_transfer_failed(
             db,
             user=user,
-            type="transfer_failed",
-            title="Transfer failed",
-            body=f"Transfer to {target} failed ({transfer.failure_reason}). Funds were returned to your collection account.",
+            transfer=transfer,
+            message=transfer.failure_reason,
         )
         return "processed"
 

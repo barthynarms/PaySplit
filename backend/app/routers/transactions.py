@@ -201,6 +201,9 @@ def _get_transaction_detail(db: Session, user: User, txn_type: str, txn_id: UUID
                         LedgerTransaction.reference == f"transfer:{txn_id}",
                         LedgerTransaction.reference.like(f"transfer:{txn_id}:%"),
                         LedgerTransaction.reference.like(f"transfer_rev:{txn_id}:%"),
+                        LedgerTransaction.reference.like(
+                            f"transfer_reconcile_success:{txn_id}:%"
+                        ),
                     )
                 )
                 .order_by(LedgerTransaction.created_at)

@@ -149,6 +149,25 @@ def _deactivate_other_rules(db: Session, user_id: UUID, except_rule_id: UUID | N
         other.active = False
 
 
+def _ensure_beneficiaries_not_deleted(db: Session, rule: SplitRule) -> None:
+    """Block activation while any existing rule item points at a deleted beneficiary."""
+    stale = db.scalar(
+        select(SplitRuleItem.id)
+        .join(Beneficiary, Beneficiary.id == SplitRuleItem.beneficiary_id)
+        .where(
+            SplitRuleItem.rule_id == rule.id,
+            SplitRuleItem.beneficiary_id.is_not(None),
+            Beneficiary.deleted_at.is_not(None),
+        )
+    )
+    if stale is not None:
+        raise HTTPException(
+            422,
+            "This rule references a deleted beneficiary. "
+            "Edit the rule items before activating it.",
+        )
+
+
 @router.get("/split-rules")
 def list_split_rules(
     user: User = Depends(get_current_user),
@@ -241,6 +260,9 @@ def _apply_rule_update(
         rule.cycle_day = body.cycle_day
     if body.active is not None:
         if body.active:
+            if body.items is None:
+                # New items are validated by _validate_items; existing ones are not.
+                _ensure_beneficiaries_not_deleted(db, rule)
             _deactivate_other_rules(db, user.id, except_rule_id=rule.id)
         rule.active = body.active
 

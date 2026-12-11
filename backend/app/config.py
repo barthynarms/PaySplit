@@ -20,7 +20,8 @@ class Settings(BaseSettings):
     dojah_base_url: str = "https://sandbox.dojah.io"
 
     kyc_max_attempts_per_day: int = 5
-    cron_secret: str = "change-me"
+    # Empty by default so /cron/run-splits fails closed unless explicitly configured.
+    cron_secret: str = ""
     cors_origins: str = "http://localhost:5173"
 
     resend_api_key: str = ""

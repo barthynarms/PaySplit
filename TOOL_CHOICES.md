@@ -1,70 +1,149 @@
-# PaySplit — Tool-Choice Writeup
+# PaySplit — Technology and Tool Choices
 
-This document explains every tool, language, framework, sandbox provider, and hosting platform chosen for PaySplit and why each was selected.
+This document explains the technologies and services selected to build PaySplit and how they support the assessment requirements.
 
----
+## 1. Backend: Python and FastAPI
 
-## 1. Backend Language & Framework: Python + FastAPI
+**Selected technologies:** Python, FastAPI, SQLAlchemy and Alembic.
 
-- **Choice:** Python 3.12+ with **FastAPI**, **SQLAlchemy 2.0**, **Alembic**, and **Pydantic v2**.
-- **Why:**
-  - Fintech correctness hinges on strict input validation and explicit schemas. FastAPI + Pydantic v2 validates every boundary (11-digit NIN/BVN, 10-digit NUBAN, positive integer kobo amounts, basis-point bounds `1..10000`, `cycle_day` `1..28`) before business logic executes.
-  - SQLAlchemy 2.0 gives direct control over database transactions, row-level constraints (`CheckConstraint`, `UniqueConstraint`, partial unique indexes), and explicit `commit`/`rollback` boundaries around external payment calls.
-  - Alembic provides deterministic, version-controlled schema migrations (`backend/migrations/versions/0001_initial_schema.py`) across local development and hosted PostgreSQL.
+Reasons for selection:
 
-## 2. Database & Authentication: Supabase (PostgreSQL + Auth)
+- Python provides readable and maintainable business logic.
+- FastAPI provides REST API development, request validation and automatic API documentation.
+- SQLAlchemy supports relational database models and transaction management.
+- Alembic provides version-controlled database migrations.
+- The framework supports automated API and integration testing.
 
-- **Choice:** **Supabase** for both managed **PostgreSQL** and **Authentication**.
-- **Why:**
-  - **PostgreSQL** enforces financial invariants at the database layer—not just in application code—such as `UNIQUE(user_id, cycle_key)` on `split_runs` (preventing double-execution of a pay cycle) and `UNIQUE(split_run_id, rule_item_id)` on `transfers` (preventing duplicate payouts).
-  - **Supabase Auth** provides email/password signup, session management, and JWT issuance on a generous free tier. Our backend (`app/auth.py`) verifies tokens statelessly against Supabase's JWKS endpoint (`ES256`/`RS256`/`EdDSA`) as well as legacy `HS256` secrets, eliminating the need to maintain custom password hashing, token rotation, and email verification infrastructure.
+## 2. Frontend: React, TypeScript and Vite
 
-## 3. Identity Verification (KYC) Sandbox: Dojah
+**Selected technologies:** React 18, TypeScript, Vite and React Router.
 
-- **Choice:** **Dojah** (`https://sandbox.dojah.io`).
-- **Why:**
-  - PaySplit requires Nigerian KYC (NIN/BVN + liveness verification). Dojah provides dedicated sandbox APIs for both **ML Liveness** (`/api/v1/ml/liveness`) and **NIN/BVN selfie verification** (`/api/v1/kyc/nin/verify`, `/api/v1/kyc/bvn/verify`) under one free developer account.
-  - We execute liveness first and only run NIN/BVN face matching when liveness passes, reducing unnecessary verification calls and blocking spoofed uploads. Only `id_last4` is stored locally.
+Reasons for selection:
 
-## 4. Payments & Virtual Accounts Sandbox: Paystack
+- React supports reusable application components.
+- TypeScript improves reliability through static type checking.
+- Vite provides fast development and production builds.
+- React Router manages navigation.
+- jsPDF supports downloadable PDF receipts and statements.
 
-- **Choice:** **Paystack** (Test Mode).
-- **Why:**
-  - Paystack supports the complete PaySplit money flow in a single free sandbox:
-    1. **Dedicated Virtual Accounts** (`POST /customer`, `POST /dedicated_account`) so each verified user gets a collection account number where salary arrives without debiting external cards/accounts.
-    2. **Bank Directory & NUBAN Resolution** (`GET /bank`, `GET /bank/resolve`) for validating beneficiary bank details before saving.
-    3. **Transfer Recipients & Payouts** (`POST /transferrecipient`, `POST /transfer`) with client-supplied idempotency references (`transfer.id`) so retries never double-pay.
-    4. **Signed Webhooks** (`charge.success`, `transfer.success`, `transfer.failed`, `transfer.reversed`) verified via HMAC-SHA512 against the raw body and re-checked via `GET /transaction/verify/{reference}`.
+## 3. Database and Authentication: Supabase
 
-## 5. Frontend Stack: React + TypeScript + Vite
+**Selected service:** Supabase Auth and PostgreSQL.
 
-- **Choice:** **React 18**, **TypeScript**, **Vite**, **React Router**, **Lucide React**, and **jsPDF**.
-- **Why:**
-  - **TypeScript** ensures request/response contracts (especially integer `*_kobo` and `basis_points` fields) match the FastAPI API at compile time.
-  - **Vite** produces fast, lightweight static bundles ready for zero-config hosting on Vercel.
-  - **jsPDF** generates genuine downloadable **PDF receipts** and **PDF statements** directly in the browser alongside the backend's **CSV statement export** (`GET /statements/export`) and **HTML/TXT receipts**.
-  - Custom CSS variables (`frontend/src/styles/app.css`) keep bundle size minimal, enforce consistent WCAG contrast, and provide `:focus-visible` keyboard navigation without heavy UI framework lock-in.
+Reasons for selection:
 
-## 6. Email & In-App Notifications: Ledger-Linked DB Notifications + Resend / SMTP
+- Supabase Auth provides user registration, login and session management.
+- PostgreSQL provides relational data storage and database constraints.
+- JWT verification protects authenticated API endpoints.
+- The managed service reduces infrastructure setup and supports rapid development.
 
-- **Choice:** First-class `notifications` table in PostgreSQL for in-app alerts, paired with **Resend** HTTP API (free tier) or standard **SMTP** (`smtplib`).
-- **Why:**
-  - Persisting `Notification` rows inside the backend gives instant, reliable in-app notifications for KYC results, incoming pay-ins, completed splits, and failed transfers.
-  - Resend's REST API requires only `httpx` (already a backend dependency) and a free API key, while SMTP serves as a universal fallback—both wrapped in best-effort error handling so an email provider outage never rolls back a financial transaction.
+## 4. Identity Verification: Dojah Sandbox
 
-## 7. Hosting & Scheduling (Free Tier): Render + Vercel + GitHub Actions
+**Selected service:** Dojah sandbox.
 
-- **Choice:**
-  - **Backend API:** **Render** (Free Web Service using `render.yaml` / `backend/Dockerfile`).
-  - **Frontend Web App:** **Vercel** (Free Hobby plan with `frontend/vercel.json` SPA rewrites).
-  - **Pay-Cycle Scheduler:** **GitHub Actions** (`.github/workflows/run-splits.yml`).
-- **Why:**
-  - **Vercel** is purpose-built for static Vite/React apps with automatic HTTPS and preview deployments.
-  - **Render** runs Python/FastAPI natively with `alembic upgrade head` on startup and a `/health` check endpoint.
-  - **GitHub Actions** provides free, version-controlled `cron` scheduling without requiring a separate paid worker dyno or Redis/Celery cluster; the endpoint `POST /cron/run-splits` is protected by `X-Cron-Secret` (`hmac.compare_digest`) and backed by database cycle locks (`UNIQUE(user_id, cycle_key)`), making scheduled triggers safe even if re-run manually.
+Website: https://sandbox.dojah.io
 
-## 8. Testing & Quality Tooling: pytest + httpx.MockTransport + SQLite
+Reasons for selection:
 
-- **Choice:** **pytest** with FastAPI `TestClient`, in-memory **SQLite**, and `httpx.MockTransport`.
-- **Why:**
-  - Backend unit and integration tests run in seconds with zero external network or database setup, verifying split math, zero-sum ledger invariants, Paystack/Dojah client payloads, webhook replay protection, transfer failure reversals, and retry idempotency.
+- The assessment requires Nigerian identity verification.
+- Dojah provides NIN and BVN verification endpoints.
+- Its liveness service supports selfie-based identity checks.
+- KYC status is used to control account provisioning and disbursement.
+
+The implementation is designed to avoid storing full identity numbers and selfie images.
+
+**Assessment status:** The integration is implemented, but the deployed sandbox verification process was not confirmed end-to-end during the assessment period. This remains an outstanding verification item.
+
+## 5. Payments: Paystack Test Mode
+
+**Selected service:** Paystack.
+
+Reasons for selection:
+
+- Supports Nigerian bank account resolution.
+- Supports transfer recipients and bank transfers.
+- Supports dedicated virtual accounts.
+- Provides webhook notifications for payment events.
+- Test mode allows integration testing without real-money transactions.
+
+Webhook signature verification, event deduplication and transfer references are used to improve payment-processing safety.
+
+**Assessment status:** The integration and automated tests are present. A complete deployed sandbox salary-pay-in-to-beneficiary-payout journey should only be claimed after successful end-to-end verification.
+
+## 6. Hosting: Vercel
+
+**Selected service:** Vercel for both frontend and backend hosting.
+
+Reasons for selection:
+
+- Supports React and Vite frontend deployments.
+- Supports the deployed FastAPI backend configuration.
+- Provides HTTPS and Git-based deployment workflows.
+- Offers a free Hobby tier suitable for assessment deployment.
+
+Deployment URLs:
+
+- Frontend: https://paysplit-web-psi.vercel.app/
+- Backend: https://paysplit-api-six.vercel.app/
+- API documentation: https://paysplit-api-six.vercel.app/docs
+
+The backend health endpoint and API documentation were successfully checked after deployment.
+
+## 7. Scheduled Jobs: GitHub Actions
+
+**Selected service:** GitHub Actions.
+
+Reasons for selection:
+
+- Supports scheduled workflows.
+- Integrates directly with the project repository.
+- Can call the protected split-processing endpoint.
+- Avoids requiring a separate continuously running worker for the assessment.
+
+The scheduled endpoint uses a secret to restrict unauthorized requests.
+
+## 8. Testing: pytest
+
+**Selected tools:** pytest, FastAPI TestClient, SQLite and HTTPX test transports.
+
+Reasons for selection:
+
+- Supports automated backend testing.
+- Tests can run without live provider calls.
+- SQLite provides an isolated testing database.
+- HTTPX transports allow provider responses to be tested.
+- Tests cover split calculations, ledger behavior, KYC logic, integrations and webhook processing.
+
+**Recorded result:** 112 backend tests passed.
+
+Automated tests demonstrate application behavior but do not replace live sandbox verification.
+
+## 9. Financial Safety Decisions
+
+PaySplit uses the following safeguards:
+
+- Money is stored in integer kobo.
+- Percentages are represented in basis points.
+- Percentage allocations are rounded down to whole kobo.
+- Ledger entries are balanced.
+- Database constraints protect against duplicate split runs and transfers.
+- Webhook signatures are verified before processing.
+- Webhook events are deduplicated.
+- KYC is required before account provisioning and disbursement.
+
+## 10. Cost Considerations
+
+The selected services were chosen to support development within free-tier and sandbox limits:
+
+| Service | Purpose |
+|---|---|
+| Supabase | Authentication and PostgreSQL |
+| Dojah Sandbox | Identity verification |
+| Paystack Test Mode | Payments and transfers |
+| Vercel | Frontend and backend hosting |
+| GitHub Actions | Scheduled processing |
+| pytest | Automated testing |
+
+No real-money payment processing is intended for this assessment.
+
+Free-tier limits and provider sandbox availability may vary.

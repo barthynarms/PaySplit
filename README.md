@@ -1,135 +1,246 @@
 # PaySplit
 
-PaySplit is an automated salary routing and savings application. A user receives salary into a dedicated virtual collection account, defines fixed and/or percentage split rules (for beneficiaries and a savings wallet), and PaySplit executes those splits automatically on pay-in or pay cycle while maintaining a zero-sum double-entry ledger.
+PaySplit is a full-stack salary allocation application that automatically distributes incoming salary payments between savings and beneficiaries according to user-defined fixed-amount and percentage split rules.
+
+## Live deployment
+
+- **Frontend:** https://paysplit-web-psi.vercel.app/
+- **Backend API:** https://paysplit-api-six.vercel.app/
+- **API Documentation:** https://paysplit-api-six.vercel.app/docs
+- **GitHub Repository:** https://github.com/barthynarms/PaySplit
+
+## Project Overview
+
+PaySplit helps users manage their income by defining how incoming salary payments should be allocated.
+
+The intended workflow is:
+
+1. Users register and log in.
+2. Users add beneficiaries and configure split rules.
+3. Users complete identity verification through Dojah.
+4. After successful KYC, PaySplit provisions a dedicated Paystack collection account and savings wallet.
+5. Incoming salary payments trigger the configured allocation rules.
+6. The application records transactions, ledger entries, transfer statuses, receipts and notifications.
+
+## Main Features
+
+- User authentication using Supabase Auth.
+- Beneficiary management.
+- Nigerian bank listing and account resolution through Paystack.
+- Fixed-amount and percentage split rules.
+- Split preview and calculation.
+- Savings wallet and collection account functionality.
+- Dojah NIN/BVN and selfie/liveness KYC integration.
+- Paystack dedicated virtual account and transfer integration.
+- Automatic and manual split processing.
+- Transaction history and receipts.
+- Account statements and exports.
+- In-app notifications.
+- Scheduled split processing.
+- Double-entry financial ledger.
+
+**Important assessment limitation:** The deployed backend health endpoint and API documentation have been verified. The backend automated test suite completed with 112 passing tests. However, the Dojah sandbox KYC flow has not been confirmed end-to-end. Consequently, successful KYC, dedicated account provisioning and beneficiary payouts should not be claimed as live-verified.
+
+## Technology Stack
+
+| Component | Technology |
+|---|---|
+| Frontend | React, TypeScript, Vite |
+| Backend | Python, FastAPI |
+| Database | PostgreSQL |
+| ORM | SQLAlchemy |
+| Migrations | Alembic |
+| Authentication | Supabase Auth |
+| KYC | Dojah Sandbox |
+| Payments | Paystack Test Mode |
+| PDF Generation | jsPDF |
+| Testing | pytest |
+| Hosting | Vercel |
+| Scheduled Jobs | GitHub Actions |
+
+## Financial Safety and Correctness
+
+- Monetary values are represented in integer kobo rather than floating-point naira.
+- Percentage allocations use basis points (10% = 1,000 basis points).
+- Percentage allocations are rounded down to whole kobo.
+- Unallocated balances remain in the collection account.
+- Ledger transactions use balanced debit and credit entries.
+- Database uniqueness constraints help prevent duplicate split executions and transfers.
+- Paystack webhook signatures are verified using HMAC-SHA512.
+- Webhook events are deduplicated before processing.
+- KYC verification is required before account provisioning and disbursement.
+- Full NIN/BVN numbers and selfie images are not intended to be stored.
 
 ## Repository Structure
 
-- `backend/` — FastAPI API, SQLAlchemy models, Alembic migrations, Dojah KYC client, Paystack client, double-entry ledger, split calculator, and pytest suite.
-- `frontend/` — React + TypeScript + Vite web application (Dashboard, Split Rule Builder, Beneficiaries, History/Receipts/Statements, KYC & Account Setup, Settings, In-App Notifications).
-- `backend/vercel.json` & `backend/api/index.py` — Vercel (free Hobby) serverless deployment for the API; `backend/Dockerfile` is the container alternative (runs `alembic upgrade head` on startup).
-- `.github/workflows/run-splits.yml` — Scheduled daily cron job calling `POST /cron/run-splits`.
-- `TOOL_CHOICES.md` — Detailed rationale for languages, frameworks, sandboxes, and hosting platforms.
+```text
+PaySplit/
+├── backend/
+│   ├── app/
+│   │   ├── integrations/
+│   │   ├── routers/
+│   │   └── services/
+│   ├── migrations/
+│   ├── tests/
+│   ├── api/
+│   ├── scripts/
+│   └── requirements.txt
+├── frontend/
+│   ├── src/
+│   │   ├── pages/
+│   │   ├── components/
+│   │   ├── context/
+│   │   └── api/
+│   └── package.json
+├── .github/
+│   └── workflows/
+├── README.md
+└── TOOL_CHOICES.md
+```
 
----
+## Local Installation
 
-## Architecture & Core Guarantees
-
-1. **Integer Money & Pure Split Math**
-   - All money is stored and computed in integer kobo (`BigInteger`); percentages are stored as basis points (`10% = 1000`).
-   - `backend/app/services/split.py` rounds percentage allocations down (`floor`) and leaves any unallocated remainder or rounding dust in the user's `collection` account so `sum(allocations) + unallocated == input_kobo`.
-2. **Double-Entry Zero-Sum Ledger**
-   - `backend/app/services/ledger.py` posts balanced `LedgerTransaction`s whose `LedgerEntry` rows always sum to `0`. Account balances are derived from `SUM(amount_kobo)`.
-3. **KYC Gating & Data Minimization**
-   - Unverified users can add beneficiaries and configure split rules, but disbursements (`POST /accounts/setup`, `POST /splits/run`, `POST /transfers/{id}/retry`) require `kyc_status == "verified"` via Dojah liveness + NIN/BVN face match (`POST /kyc/verify`).
-   - Full NIN/BVN numbers and selfies are never stored; only `id_last4` is persisted.
-4. **Idempotency & Double-Run Protection**
-   - `UNIQUE(user_id, cycle_key)` on `split_runs` prevents a pay cycle from running twice.
-   - `UNIQUE(split_run_id, rule_item_id)` on `transfers` prevents paying a rule item twice in one run.
-   - Outgoing transfers use `transfer.id` as the Paystack transfer `reference` on initial attempts and ambiguous `pending` retries. Confirmed `failed` / `reversed` transfers reverse the ledger debit idempotently (`transfer_rev:{id}:{attempts}`) before allowing retry.
-   - Paystack webhooks (`POST /webhooks/paystack`) verify the HMAC-SHA512 signature on the raw request body and persist `WebhookEvent(provider, event_ref)` before processing.
-
----
-
-## Local Setup
-
-### 1. Backend (`backend/`)
+### Backend
 
 ```powershell
 cd backend
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
 Copy-Item .env.example .env
-# Fill in DATABASE_URL, SUPABASE_URL, PAYSTACK_SECRET_KEY, DOJAH_APP_ID, DOJAH_SECRET_KEY
 ```
 
-Run tests (uses in-memory SQLite; no Postgres required):
+Configure the required environment variables in `backend/.env`.
+
+Run database migrations:
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -v
+alembic upgrade head
 ```
 
-Run database migrations and start the API:
+Start the API:
 
 ```powershell
-.\.venv\Scripts\python.exe -m alembic upgrade head
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --reload
+uvicorn app.main:app --reload
 ```
 
-API docs will be available at `http://127.0.0.1:8000/docs`.
+API documentation:
 
-### 2. Frontend (`frontend/`)
+```text
+http://127.0.0.1:8000/docs
+```
+
+Run automated tests:
+
+```powershell
+python -m pytest -v
+```
+
+The recorded backend test result is **112 passed**.
+
+### Frontend
+
+Open another terminal:
 
 ```powershell
 cd frontend
 Copy-Item .env.example .env.local
-# Fill in VITE_API_URL=http://127.0.0.1:8000, VITE_SUPABASE_URL, VITE_SUPABASE_ANON_KEY
 npm install
 npm run dev
 ```
 
-Open `http://localhost:5173`.
+Configure the frontend environment variables:
 
----
+```text
+VITE_API_URL
+VITE_SUPABASE_URL
+VITE_SUPABASE_ANON_KEY
+```
 
-## Free Deployment & Scheduler Setup
+Open:
 
-### Step 1: Supabase (Auth + PostgreSQL)
-1. Create a free Supabase project at [supabase.com](https://supabase.com).
-2. Copy **Project URL** (`SUPABASE_URL` / `VITE_SUPABASE_URL`), **anon public key** (`VITE_SUPABASE_ANON_KEY`), and the Postgres **Connection string** (`DATABASE_URL`, using the `postgresql+psycopg://...` scheme — prefer the **Session pooler** URI, port 5432, so it works over IPv4).
-3. In **Authentication → URL Configuration**, add your deployed Vercel URL to **Site URL** and **Redirect URLs**.
+```text
+http://localhost:5173
+```
 
-### Step 2: Deploy the API on Vercel (Free Hobby)
-1. Import the repo at [vercel.com](https://vercel.com) → **Add New → Project**, set **Root Directory** to `backend` and **Framework Preset** to `Other`. The Python serverless function (`backend/api/index.py`) and its routing (`backend/vercel.json`) are auto-detected.
-2. Configure Environment Variables (Project → Settings → Environment Variables):
-   - `DATABASE_URL` (Supabase **Session pooler** connection string with the `postgresql+psycopg://` scheme)
-   - `SUPABASE_URL`
-   - `SUPABASE_JWT_SECRET` (only if using legacy HS256 JWTs)
-   - `PAYSTACK_SECRET_KEY` (Paystack Test Secret Key)
-   - `PAYSTACK_WEBHOOK_SECRET` (optional `whsec_...` signing secret)
-   - `DOJAH_APP_ID` & `DOJAH_SECRET_KEY` (`DOJAH_BASE_URL` defaults to the sandbox)
-   - `CRON_SECRET` (random secret string)
-   - `CORS_ORIGINS=https://<your-web-app>.vercel.app`
-   - Optional email alerts: `RESEND_API_KEY` + `EMAIL_FROM` (or `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`)
-3. Run the database migrations once from your machine (serverless functions can't):
-   ```bash
-   cd backend
-   export DATABASE_URL="<the production connection string>"
-   alembic upgrade head
-   ```
-4. Once deployed, confirm `https://<your-api>.vercel.app/health` returns `{"status":"ok"}`.
-5. In **Paystack Dashboard → Settings → API Keys & Webhooks**, set the **Test Webhook URL** to:
-   `https://<your-api>.vercel.app/webhooks/paystack`
+## Environment Configuration
 
-### Step 3: Deploy Frontend on Vercel (Free Hobby)
-1. Import the repo in [vercel.com](https://vercel.com) and set **Root Directory** to `frontend`.
-2. Add Environment Variables:
-   - `VITE_API_URL=https://<your-api>.vercel.app`
-   - `VITE_SUPABASE_URL=https://<your-project>.supabase.co`
-   - `VITE_SUPABASE_ANON_KEY=<your-anon-key>`
-3. Deploy (SPA routes are handled by `frontend/vercel.json`).
+### Backend environment variables
 
-### Step 4: Enable Scheduled Splits (GitHub Actions Cron)
-1. In your GitHub repository → **Settings → Secrets and variables → Actions**, add:
-   - `PAYSPLIT_API_URL` = `https://<your-api>.vercel.app`
-   - `CRON_SECRET` = same value configured on Vercel
-2. The workflow in `.github/workflows/run-splits.yml` runs daily at `08:00 UTC` (and can also be triggered manually via **Actions → Scheduled Salary Split Runner → Run workflow**).
+Refer to `backend/.env.example`.
 
----
+Important variables include:
 
-## Live End-to-End Verification & Demo Walkthrough (3–5 Minutes)
+- `DATABASE_URL`
+- `SUPABASE_URL`
+- `SUPABASE_JWT_SECRET`
+- `PAYSTACK_SECRET_KEY`
+- `PAYSTACK_WEBHOOK_SECRET`
+- `DOJAH_APP_ID`
+- `DOJAH_SECRET_KEY`
+- `DOJAH_BASE_URL`
+- `CRON_SECRET`
+- `CORS_ORIGINS`
 
-1. **Sign Up & Auth (`0:00–0:45`)**
-   - Open your live Vercel URL, create an account, and confirm email if prompted by Supabase.
-   - Point out the verification banner: unverified users can configure beneficiaries and split rules, while disbursement is gated behind KYC.
-2. **Beneficiaries & Split Rule Builder (`0:45–1:45`)**
-   - Go to **Beneficiaries**, pick a bank, resolve a test NUBAN account, and save recipients (e.g., Mother, Brother).
-   - Go to **Split Rules**, add fixed and percentage allocations plus a **Savings Wallet** allocation, and run the **Live Split Simulator** on `₦600,000`.
-3. **KYC Verification & Collection Account Setup (`1:45–2:45`)**
-   - Open **Verification & Account**, submit a sandbox NIN/BVN + webcam/uploaded selfie (`POST /kyc/verify`), and verify `KYC Verified` status.
-   - Provision the Paystack Dedicated Virtual Account + Savings Wallet (`POST /accounts/setup`).
-4. **Simulated Salary Pay-In & Auto-Split (`2:45–3:45`)**
-   - Trigger a Paystack test transfer to the dedicated virtual account (or run `python -m scripts.simulate_paystack_webhook --account <DVA> --naira 600000 --url https://<your-api>.vercel.app/webhooks/paystack` with `PAYSTACK_VERIFY_CHARGES=false`).
-   - Refresh the **Dashboard**: show the incoming pay-in credited, automatic split executed, Savings Wallet balance increased, and collection account holding only the unallocated remainder.
-5. **History, Double-Entry Ledger, Receipts, Statements & Notifications (`3:45–4:45`)**
-   - Open the **Notification Bell** to show in-app alerts (`Payment received`, `Split completed`).
-   - Open **History & Statements**: inspect a transfer's zero-sum ledger entries, download a **PDF Receipt**, and export a **CSV** or **PDF Statement**.
+### Frontend environment variables
+
+Refer to `frontend/.env.example`.
+
+- `VITE_API_URL`
+- `VITE_SUPABASE_URL`
+- `VITE_SUPABASE_ANON_KEY`
+
+Never commit secret keys, database passwords or private credentials.
+
+## Deployment
+
+The frontend and backend are deployed separately on Vercel.
+
+### Backend
+
+- Root directory: `backend`
+- URL: https://paysplit-api-six.vercel.app/
+- Health endpoint: https://paysplit-api-six.vercel.app/health
+- API documentation: https://paysplit-api-six.vercel.app/docs
+
+### Frontend
+
+- Root directory: `frontend`
+- URL: https://paysplit-web-psi.vercel.app/
+
+The frontend uses `VITE_API_URL` to communicate with the deployed backend.
+
+### Scheduled processing
+
+GitHub Actions is used for scheduled split processing. The workflow calls the protected backend cron endpoint using configured repository secrets.
+
+## Assessment Demonstration
+
+Suggested 3–5 minute walkthrough:
+
+1. Show user authentication and the dashboard.
+2. Demonstrate beneficiary management.
+3. Demonstrate fixed and percentage split rules and the split preview.
+4. Show transaction history, notifications, receipts and statements where available.
+5. Explain the integer-kobo calculation, double-entry ledger, webhook verification and idempotency safeguards.
+6. Explain the Dojah sandbox limitation honestly.
+
+Do not present an unverified KYC or payment flow as successfully completed.
+
+## Known Limitations and Future Verification
+
+- Complete the Dojah sandbox liveness and NIN/BVN verification journey.
+- Verify dedicated account and savings wallet provisioning after successful KYC.
+- Complete a Paystack sandbox salary pay-in through webhook processing.
+- Verify automatic beneficiary transfers and ledger balances end-to-end.
+- Confirm scheduled processing and notification delivery.
+
+## Security
+
+PaySplit is intended for sandbox assessment testing.
+
+- Use Paystack test credentials.
+- Use Dojah sandbox credentials.
+- Do not use real money for assessment testing.
+- Do not expose NIN/BVN details or selfie images.
+- Keep all private credentials outside version control.

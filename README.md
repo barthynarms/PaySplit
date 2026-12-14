@@ -22,6 +22,13 @@ The intended workflow is:
 5. Incoming salary payments trigger the configured allocation rules.
 6. The application records transactions, ledger entries, transfer statuses, receipts and notifications.
 
+## Project Demo
+
+Watch the PaySplit application demonstration:
+
+**Watch Demo Video:** https://youtu.be/fbrheF5o_MM
+The video demonstrates the application's dashboard, beneficiary management, salary split rules, transaction records, and backend API documentation.
+
 ## Main Features
 
 - User authentication using Supabase Auth.
